@@ -78,6 +78,9 @@ const TOKEN_KEY = 'auth_token';
 const USER_ID_KEY = 'user_id';
 const AUCTION_DURATION_MS = 30 * 60 * 1000;
 
+// Toggle for client-side price polling to avoid continuous backend load
+const ENABLE_PRICE_POLLING = false;
+
 const HomeScreen: React.FC = () => {
   const navigation = useNavigation<any>();
   const {wishlist, toggleWishlist, isWishlisted} = useWishlist();
@@ -113,6 +116,10 @@ const HomeScreen: React.FC = () => {
   const bidInitializedRef = useRef<string | null>(null);
   const countdownInterval = useRef<NodeJS.Timeout | null>(null);
   const notificationAnim = useRef(new Animated.Value(-100)).current;
+  const hasRequestedLiveCarsRef = useRef(false);
+
+  // NEW: fetch lock set to prevent duplicate concurrent fetches
+  const fetchingRef = useRef<Set<string>>(new Set());
 
   const route = useRoute<HomeScreenRouteProp>();
   const routeParams = route.params;
@@ -220,25 +227,20 @@ const HomeScreen: React.FC = () => {
 
   // === IMMEDIATE CAR DISPLAY (FALLBACK) ===
   useEffect(() => {
-    console.log('🔍 IMMEDIATE DISPLAY - liveCars count:', liveCars.length);
-    // Set filteredLiveCars immediately when liveCars changes
+    // Set filteredLiveCars immediately when liveCars changes, but don't clear on empty
     if (liveCars.length > 0) {
-      console.log('✅ Setting filteredLiveCars immediately to show cars');
       setFilteredLiveCars(liveCars);
     }
   }, [liveCars]);
 
   // === AUCTION TIME LOGIC ===
   useEffect(() => {
-    console.log('🔍 AUCTION TIME LOGIC - liveCars:', liveCars.length);
-    console.log('🔍 liveCars data:', JSON.stringify(liveCars, null, 2));
     const now = Date.now();
     const newAuctionTimes: {[key: string]: {start: number; end: number}} = {
       ...carAuctionTimes,
     };
     let hasNewCars = false;
     liveCars.forEach(car => {
-      console.log(`🔍 Processing car ${car.id}:`, car);
       if (car.id && !carAuctionTimes[car.id]) {
         let startTime =
           parseDateTime(car.auctionStartTime) ||
@@ -252,31 +254,21 @@ const HomeScreen: React.FC = () => {
 
         // Ensure endTime is always in the future
         if (endTime <= now) {
-          console.log(`⚠️ Car ${car.id} has past endTime (${endTime}), setting to future`);
           endTime = now + AUCTION_DURATION_MS; // Set to 30 minutes from now
           startTime = now;
         }
 
-        console.log(`✅ Setting auction time for car ${car.id}:`, {
-          startTime,
-          endTime,
-          remainingMs: endTime - now,
-          remainingMinutes: Math.floor((endTime - now) / 60000)
-        });
         newAuctionTimes[car.id] = {start: startTime, end: endTime};
         hasNewCars = true;
       }
     });
     if (hasNewCars) {
-      console.log('✅ Setting carAuctionTimes:', newAuctionTimes);
       setCarAuctionTimes(newAuctionTimes);
     }
   }, [liveCars, carAuctionTimes, parseDateTime]);
 
   useEffect(() => {
-    console.log('🔍 FILTERING EFFECT - carAuctionTimes keys:', Object.keys(carAuctionTimes).length);
     if (Object.keys(carAuctionTimes).length === 0) {
-      console.log('⚠️ No carAuctionTimes, skipping filtering');
       return;
     }
     if (countdownInterval.current) clearInterval(countdownInterval.current);
@@ -287,29 +279,23 @@ const HomeScreen: React.FC = () => {
       const expiredCarIds: string[] = [];
       liveCars.forEach(car => {
         if (!car.id) {
-          console.log('⚠️ Car has no id, skipping:', car);
           return;
         }
         const auctionTime = carAuctionTimes[car.id];
         if (!auctionTime) {
-          console.log(`⚠️ No auction time for car ${car.id}, keeping it visible`);
           // Keep cars visible even if they don't have auction times set yet
           activeCars.push(car);
           newTimers[car.id] = '00:30:00'; // Default timer
           return;
         }
         const remainingMs = auctionTime.end - now;
-        console.log(`🔍 Car ${car.id} - remainingMs: ${remainingMs}, end: ${auctionTime.end}, now: ${now}`);
         if (remainingMs > 0) {
           newTimers[car.id] = formatCountdown(remainingMs);
           activeCars.push(car);
         } else {
-          console.log(`⏰ Car ${car.id} auction expired, removing`);
           expiredCarIds.push(car.id);
         }
       });
-      console.log('🔍 Active cars count:', activeCars.length);
-      console.log('🔍 Expired cars:', expiredCarIds);
       setCountdownTimers(newTimers);
       setFilteredLiveCars(activeCars);
       if (expiredCarIds.length > 0) {
@@ -349,15 +335,21 @@ const HomeScreen: React.FC = () => {
   const userInfo = routeParams?.userInfo;
 
   useEffect(() => {
-    if (token && connectionStatus === 'disconnected') connectWebSocket(token);
+    if (connectionStatus === 'disconnected') {
+      connectWebSocket();
+    }
+
+    // Request live cars only once after a successful connection to avoid loops
     if (
       isConnected &&
       connectionStatus === 'connected' &&
-      liveCars.length === 0
+      !hasRequestedLiveCarsRef.current
     ) {
-      setTimeout(getLiveCars, 1000);
+      hasRequestedLiveCarsRef.current = true;
+      console.log('📤 HomeScreen requesting liveCars once after connect');
+      getLiveCars();
     }
-  }, [token, connectionStatus, isConnected, liveCars.length]);
+  }, [connectionStatus, isConnected]);
 
   useEffect(() => {
     if (connectionStatus === 'connected' || connectionStatus === 'error') {
@@ -367,8 +359,10 @@ const HomeScreen: React.FC = () => {
     }
   }, [connectionStatus]);
 
-  // === PRICE POLLING ===
+  // === PRICE POLLING (DISABLED BY DEFAULT TO AVOID BACKEND LOOPS) ===
   useEffect(() => {
+    if (!ENABLE_PRICE_POLLING) return;
+
     if (filteredLiveCars.length > 0) {
       const interval = setInterval(() => {
         filteredLiveCars.forEach(car => {
@@ -383,7 +377,7 @@ const HomeScreen: React.FC = () => {
     setRefreshing(true);
     try {
       if (isConnected) getLiveCars();
-      else if (token) connectWebSocket(token);
+      else connectWebSocket();
     } catch (error) {
     } finally {
       setTimeout(() => setRefreshing(false), 2000);
@@ -392,8 +386,7 @@ const HomeScreen: React.FC = () => {
 
   const handleRetry = () => {
     setIsLoading(true);
-    if (token) connectWebSocket(token);
-    else Alert.alert('Authentication Required', 'Please login again.');
+    connectWebSocket();
   };
 
   // === API CALLS ===
@@ -401,7 +394,7 @@ const HomeScreen: React.FC = () => {
     bidCarId: string,
   ): Promise<LivePriceData | null> => {
     try {
-      const livePriceUrl = `http://192.168.1.72:8086/Bid/getliveValue?bidCarId=${bidCarId}`;
+      const livePriceUrl = `http://10.242.78.143:8086/Bid/getliveValue?bidCarId=${bidCarId}`;
       const response = await fetch(livePriceUrl);
       const data = await response.json();
       const price = data?.object?.price ?? 0;
@@ -432,8 +425,16 @@ const HomeScreen: React.FC = () => {
     beadingCarId: string,
     bidCarId: string,
   ) => {
+    // NEW: prevent concurrent duplicate fetches for same car
+    const key = `${beadingCarId}-${bidCarId}`;
+    if (fetchingRef.current.has(key)) {
+      // already fetching this car
+      return;
+    }
+    fetchingRef.current.add(key);
+
     try {
-      const imageUrl = `http://192.168.1.72:8086/uploadFileBidCar/getByBidCarID?beadingCarId=${beadingCarId}`;
+      const imageUrl = `http://10.242.78.143:8086/uploadFileBidCar/getByBidCarID?beadingCarId=${beadingCarId}`;
       const imageResponse = await fetch(imageUrl);
       const imageText = await imageResponse.text();
       let imageDataArray: any[] = [];
@@ -454,7 +455,7 @@ const HomeScreen: React.FC = () => {
             item.subtype?.toLowerCase() === 'coverimage') &&
           String(item.beadingCarId) === String(beadingCarId),
       );
-      const carIdUrl = `http://192.168.1.72:8086/BeadingCarController/getByBidCarId/${bidCarId}`;
+      const carIdUrl = `http://10.242.78.143:8086/BeadingCarController/getByBidCarId/${bidCarId}`;
       const carIdResponse = await fetch(carIdUrl);
       const carIdText = await carIdResponse.text();
       let carIdData: any = null;
@@ -469,20 +470,28 @@ const HomeScreen: React.FC = () => {
         setCarDetailsData(prev => ({...prev, [bidCarId]: carIdData || {}}));
       }
       fetchLivePrice(bidCarId);
-    } catch (error: any) {}
+    } catch (error: any) {
+      // optional: set some error state / logging
+      console.error('Error fetching car image/details', error);
+    } finally {
+      // release lock
+      fetchingRef.current.delete(key);
+    }
   };
 
+  // EFFECT: fetch images/details only when filteredLiveCars changes (prevents loop)
   useEffect(() => {
     filteredLiveCars.forEach(car => {
       const beadingId = car.beadingCarId || car.id;
       const bidId = car.bidCarId || car.id;
-      const hasImage = !!(carImageData[bidId] || carImageData[beadingId]);
-      const hasDetails = !!carDetailsData[bidId];
-      if (!hasImage || !hasDetails) {
+
+      if (!carDetailsData[bidId] || !carImageData[beadingId]) {
         fetchCarImageAndDetails(beadingId, bidId);
       }
     });
-  }, [filteredLiveCars, carImageData, carDetailsData]);
+    // intentionally only depend on filteredLiveCars to avoid rerun loops
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filteredLiveCars]);
 
   // === MODAL HANDLERS ===
   const openCarDetailsModal = async (car: Car) => {
@@ -585,7 +594,7 @@ const HomeScreen: React.FC = () => {
         amount: bidValue,
       };
 
-      const bidUrl = `http://192.168.1.72:8086/Bid/placeBid?bidCarId=${selectedCar.bidCarId}`;
+      const bidUrl = `http://10.242.78.143:8086/Bid/placeBid?bidCarId=${selectedCar.bidCarId}`;
       const response = await fetch(bidUrl, {
         method: 'POST',
         headers: {
